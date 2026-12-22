@@ -20,6 +20,7 @@
 import { getRevenueSummary } from "@/lib/paid-revenue";
 import { apiError } from "@/lib/api/errors";
 import { authorizeRequest } from "@/lib/api/policy";
+import { clientIpFrom } from "@/lib/api/origin";
 import {
   parseNonNegativeIntegerParam,
   parsePositiveIntegerParam,
@@ -31,17 +32,6 @@ const DEFAULT_OFFSET = 0;
 const MAX_OFFSET = 10_000;
 const DEFAULT_LIMIT = 25;
 const MAX_LIMIT = 100;
-
-function clientIp(req: Request): string {
-  const xff = req.headers.get("x-forwarded-for");
-  if (xff) {
-    const first = xff.split(",")[0]?.trim();
-    if (first) return first;
-  }
-  const real = req.headers.get("x-real-ip");
-  if (real) return real.trim();
-  return "unknown";
-}
 
 export async function GET(req: Request): Promise<Response> {
   const url = new URL(req.url);
@@ -84,7 +74,7 @@ export async function GET(req: Request): Promise<Response> {
 
   const auth = await authorizeRequest("public_read", {
     route: "/api/payments/revenue",
-    ip: clientIp(req),
+    ip: clientIpFrom(req.headers),
   });
   if (!auth.allowed && auth.error) {
     // Over-limit callers get the tier's 429 (including its rate-limit

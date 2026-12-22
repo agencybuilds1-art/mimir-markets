@@ -187,21 +187,21 @@ export interface ProcessPersonaClaimResult {
   receipt: PersonaStakeReceipt | null;
 }
 
+export interface PeerReadPrecheckResult {
+  eligible: boolean;
+  skipReason?: PersonaPrecheckSkipReason | "missing-wallet";
+}
+
 /**
- * Runs the pure eligibility pre-check for a (persona, claim) pair before
- * buying any peer-reasoning reads or invoking `runPersonaForClaim`.
- *
- * Dependency overrides allow deterministic unit testing with stubbed wallet,
- * RPC, and payment transports.
+ * Whether a persona can still stake on a claim, checked before any paid peer
+ * read: wallet present, the pure claim/roster checks (zero RPC), then the
+ * bankroll. The council worker gates its peer-read purchases on this.
  */
-export async function processPersonaClaimWithPeerReads(
+export async function precheckPersonaBeforePeerReads(
   persona: PersonaSpec,
   claim: ClaimOnChain,
-  ctx: PersonaRunnerContext,
-  activePersonas: PersonaSpec[],
-  peerReads: PeerReadCycleConfig,
-  deps: ProcessPersonaClaimDeps = {},
-): Promise<ProcessPersonaClaimResult> {
+  deps: Pick<ProcessPersonaClaimDeps, "getWalletAddress" | "readBalances" | "logger"> = {},
+): Promise<PeerReadPrecheckResult> {
   const logger = deps.logger ?? console;
   const getWalletAddress =
     deps.getWalletAddress ??
@@ -215,29 +215,13 @@ export async function processPersonaClaimWithPeerReads(
       return getCouncilWallet(p.slug).address;
     });
   const readBalances = deps.readBalances ?? readAgentBalances;
-  const buyPeerReasoningFn = deps.buyPeerReasoning ?? buyPeerReasoning;
-  const runPersona = deps.runPersona ?? runPersonaForClaim;
 
   const address = getWalletAddress(persona);
-  if (!address) {
-    return {
-      status: "skipped",
-      skipReason: "missing-wallet",
-      peerReadsBought: 0,
-      receipt: null,
-    };
-  }
+  if (!address) return { eligible: false, skipReason: "missing-wallet" };
 
   // Stage 1: pure claim/roster pre-check (zero RPC, zero peer-read purchases).
   const claimPrecheck = precheckPersonaForClaim({ persona, claim, address });
-  if (!claimPrecheck.eligible) {
-    return {
-      status: "skipped",
-      skipReason: claimPrecheck.skipReason,
-      peerReadsBought: 0,
-      receipt: null,
-    };
-  }
+  if (!claimPrecheck.eligible) return { eligible: false, skipReason: claimPrecheck.skipReason };
 
   // Stage 2: bankroll pre-check before buying peer reads.
   const balances = await readBalances(address);
@@ -255,9 +239,35 @@ export async function processPersonaClaimWithPeerReads(
         `[council:${persona.slug}] insufficient USDC (account ${balances.usdc.toFixed(2)}), skipping`,
       );
     }
+    return { eligible: false, skipReason: balancePrecheck.skipReason };
+  }
+  return { eligible: true };
+}
+
+/**
+ * Runs the pure eligibility pre-check for a (persona, claim) pair before
+ * buying any peer-reasoning reads or invoking `runPersonaForClaim`.
+ *
+ * Dependency overrides allow deterministic unit testing with stubbed wallet,
+ * RPC, and payment transports.
+ */
+export async function processPersonaClaimWithPeerReads(
+  persona: PersonaSpec,
+  claim: ClaimOnChain,
+  ctx: PersonaRunnerContext,
+  activePersonas: PersonaSpec[],
+  peerReads: PeerReadCycleConfig,
+  deps: ProcessPersonaClaimDeps = {},
+): Promise<ProcessPersonaClaimResult> {
+  const logger = deps.logger ?? console;
+  const buyPeerReasoningFn = deps.buyPeerReasoning ?? buyPeerReasoning;
+  const runPersona = deps.runPersona ?? runPersonaForClaim;
+
+  const precheck = await precheckPersonaBeforePeerReads(persona, claim, deps);
+  if (!precheck.eligible) {
     return {
       status: "skipped",
-      skipReason: balancePrecheck.skipReason,
+      skipReason: precheck.skipReason,
       peerReadsBought: 0,
       receipt: null,
     };

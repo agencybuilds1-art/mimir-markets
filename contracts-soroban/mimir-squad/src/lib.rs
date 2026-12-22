@@ -27,6 +27,8 @@ mod test_decimals;
 #[cfg(test)]
 mod test_dust_isolation;
 #[cfg(test)]
+mod test_entry_ttl;
+#[cfg(test)]
 mod test_fee_rounding;
 #[cfg(test)]
 mod test_fee_recipient_rotation;
@@ -56,5 +58,7 @@ mod test_batch_read;
 mod test_entitlements;
 #[cfg(test)]
 mod test_instance_ttl;
+#[cfg(test)]
+mod test_pause;
 #[cfg(test)]
 mod test_reconciliation_fixture;

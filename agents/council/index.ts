@@ -45,6 +45,7 @@ import { requireAnyLLMKey, applyWorkerGeminiKey } from "../../lib/agent-bootstra
 import { BATCH_GET_CLAIMS_MAX, batchGetClaims, getClaimCount, readClaimRaw } from "../../lib/contract";
 import { readAgentBalances } from "../../lib/agent-wallets";
 import { STELLAR_NETWORK, requireMarketContractId } from "../../lib/stellar";
+import { formatAtomicUsdc } from "../../lib/usdc";
 import { reportingPoll, runWorkerLoop } from "../../lib/ops/heartbeat";
 import {
   councilCycleError,
@@ -78,23 +79,25 @@ import {
   philosopherPublicEnv,
   philosopherSecretEnv,
 } from "./philosophers";
+import { precheckPersonaBeforePeerReads, runPersonaForClaim } from "./shared/persona-runner";
 import {
   PersonaEvaluationTimeoutError,
   runWithPersonaDeadline,
 } from "./shared/persona-deadline";
-import {
-  processPersonaClaimWithPeerReads,
-  runPersonaForClaim,
-} from "./shared/persona-runner";
 import { pruneEvidenceCache } from "./shared/evidence-cache";
-import { prunePeerReasoningCache } from "./shared/peer-reasoning";
+import {
+  buyPeerReasoningDetailed,
+  claimStatementDigest,
+  peerReasoningCacheKey,
+  prunePeerReasoningCache,
+} from "./shared/peer-reasoning";
 import { toClaimOnChain } from "./shared/types";
-import { parseCouncilConfig } from "./shared/config";
+import { parseCouncilConfig, resolvePeerReadCycleCapUnits } from "./shared/config";
+import { createPeerReadCycleBudget } from "./shared/peer-read-budget";
 import { maxAgeForCategory } from "./shared/evidence-freshness";
 import type {
   ClaimOnChain,
   PersonaRunnerContext,
-  PersonaStakeReceipt,
   EvidenceCacheEntry,
 } from "./shared/types";
 
@@ -125,8 +128,7 @@ const PEER_READS_ENABLED   = process.env.COUNCIL_PEER_READS === "1";
 const PEER_READS_BASE_URL  = process.env.MIMIR_BASE_URL ?? "http://localhost:3000";
 const PEER_READS_PER_PERSONA = CONFIG.peerReadsPerPersona;
 const PEER_READ_DELAY_MS   = CONFIG.peerReadDelayMs;
-const PEER_READ_CAP_USDC   = CONFIG.peerReadCapUsdc;
-const DRY_RUN              = process.env.COUNCIL_DRY_RUN === "1";
+const PEER_READ_CAP_UNITS  = CONFIG.peerReadCapUnits;
 const PERSONA_DEADLINE_MS  = CONFIG.personaDeadlineMs;
 const CONTRACT_ID          = requireMarketContractId();
 
@@ -188,6 +190,8 @@ const ACTIVE_PHILOSOPHERS: PersonaSpec[] = PHILOSOPHERS_ENABLED
 
 /** Both juries, in one list for the cycle loop. Track stays readable per persona. */
 const ALL_ACTIVE = [...ACTIVE_PERSONAS, ...ACTIVE_PHILOSOPHERS];
+/** Total peer-read spend allowed across all personas in one cycle (atomic USDC). */
+const PEER_READ_CYCLE_CAP_UNITS = resolvePeerReadCycleCapUnits(CONFIG, ALL_ACTIVE.length);
 
 if (ALL_ACTIVE.length === 0) {
   console.error("[council] No personas have wallets configured. Exiting.");
@@ -288,6 +292,8 @@ async function poll(): Promise<CouncilCycleSummary> {
 
   let evaluationsThisCycle = 0;
   let stakesThisCycle = 0;
+  const peerReadBudget = createPeerReadCycleBudget(PEER_READ_CAP_UNITS, PEER_READ_CYCLE_CAP_UNITS);
+  let peerReadCapLogged = false;
   let timeoutsThisCycle = 0;
   let failuresThisCycle = 0;
   const timedOutPersonas: string[] = [];
@@ -296,33 +302,58 @@ async function poll(): Promise<CouncilCycleSummary> {
     for (const claim of claims) {
       evaluationsThisCycle += 1;
       try {
-        const result = await runWithPersonaDeadline({
-          personaSlug: persona.slug,
-          claimId: claim.id,
-          deadlineMs: PERSONA_DEADLINE_MS,
-          task: () =>
-            processPersonaClaimWithPeerReads(
-              persona,
+        // Buy peer reads only for claims this persona can still stake on.
+        if (
+          PEER_READS_ENABLED &&
+          PEER_READS_PER_PERSONA > 0 &&
+          (await precheckPersonaBeforePeerReads(persona, claim)).eligible
+        ) {
+          const allowanceUnits = peerReadBudget.allowanceUnits();
+          if (allowanceUnits <= 0n) {
+            if (!peerReadCapLogged) {
+              peerReadCapLogged = true;
+              console.log(
+                `[council] peer-read cycle cap reached ` +
+                `(${formatAtomicUsdc(peerReadBudget.spentUnits)} of ` +
+                `${formatAtomicUsdc(peerReadBudget.cycleCapUnits)} USDC spent); ` +
+                `no more peer reads this cycle`,
+              );
+            }
+          } else {
+            const digest = claimStatementDigest(claim);
+            const outcome = await buyPeerReasoningDetailed({
+              buyer: persona,
+              activePersonas: ALL_ACTIVE,
+              claimId: claim.id,
+              baseUrl: PEER_READS_BASE_URL,
+              readsPerPersona: PEER_READS_PER_PERSONA,
+              capUnits: allowanceUnits,
+              delayMs: PEER_READ_DELAY_MS,
+              statementDigest: digest,
               claim,
-              ctx,
-              ALL_ACTIVE,
-              {
-                enabled: PEER_READS_ENABLED,
-                baseUrl: PEER_READS_BASE_URL,
-                readsPerPersona: PEER_READS_PER_PERSONA,
-                capUsdc: PEER_READ_CAP_USDC,
-                delayMs: PEER_READ_DELAY_MS,
-                dryRun: DRY_RUN,
-              },
-              {
-                runPersona: (p, c, context) =>
-                  withBackoff("council", () => runPersonaForClaim(p, c, context), {
-                    policy: COUNCIL_BACKOFF,
-                  }) as Promise<PersonaStakeReceipt | null>,
-              },
-            ),
+            });
+            const remainingUnits = peerReadBudget.record(outcome.totalPaidUnits);
+            const reads = outcome.reads;
+            if (reads.length > 0) {
+              const formattedReads = reads.map(
+                (read) => `${read.sellerName}: ${read.reasoning}`,
+              );
+              peerReasoning.set(peerReasoningCacheKey(claim.id, persona.slug, digest), formattedReads);
+            }
+            if (reads.length > 0 || outcome.totalPaidUnits > 0n) {
+              console.log(
+                `[council:${persona.slug}] bought ${reads.length} peer read(s) for claim #${claim.id} ` +
+                `(${formatAtomicUsdc(outcome.totalPaidUnits)} USDC; ` +
+                `cycle budget left ${formatAtomicUsdc(remainingUnits)} of ` +
+                `${formatAtomicUsdc(peerReadBudget.cycleCapUnits)} USDC)`,
+              );
+            }
+          }
+        }
+        const receipt = await withBackoff("council", () => runPersonaForClaim(persona, claim, ctx), {
+          policy: COUNCIL_BACKOFF,
         });
-        if (result.receipt) stakesThisCycle += 1;
+        if (receipt) stakesThisCycle += 1;
       } catch (err) {
         if (err instanceof PersonaEvaluationTimeoutError) {
           timeoutsThisCycle += 1;
@@ -378,6 +409,11 @@ async function main(): Promise<void> {
   console.log(`  Persona cutoff : ${PERSONA_DEADLINE_MS > 0 ? `${PERSONA_DEADLINE_MS / 1000}s` : "off"}`);
   console.log(`  Peer reads     : ${PEER_READS_ENABLED ? `${PEER_READS_PER_PERSONA}/persona via ${PEER_READS_BASE_URL}` : "off"}`);
   console.log(`  Peer read gap  : ${PEER_READ_DELAY_MS / 1000}s`);
+  console.log(
+    `  Peer read caps : ${formatAtomicUsdc(PEER_READ_CAP_UNITS)} USDC/persona, ` +
+    `${formatAtomicUsdc(PEER_READ_CYCLE_CAP_UNITS)} USDC/cycle` +
+    (CONFIG.peerReadCycleCapUnits === null ? " (derived)" : ""),
+  );
   console.log(`  Poll every     : ${POLL_INTERVAL_MS / 1000}s`);
   console.log(`  Poll jitter    : ±${(POLL_JITTER_MS / 1000).toFixed(1)}s`);
   console.log("───────────────────────────────────────────────");

@@ -1,4 +1,4 @@
-import { THEME_STORAGE_KEY } from "@/lib/theme";
+import { THEME_BOOTSTRAP_SCRIPT } from "./theme-bootstrap-script.js";
 
 /**
  * Builds the pre-paint theme bootstrap script rendered inline by the root layout.
@@ -10,11 +10,6 @@ import { THEME_STORAGE_KEY } from "@/lib/theme";
  * execute the exact script shipped by app/layout.tsx.
  */
 export function buildThemeBootstrapScript(): string {
-  return (
-    "(function(){try{var t=localStorage.getItem('" +
-    THEME_STORAGE_KEY +
-    "');" +
-    "if(!t)t=window.matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';" +
-    "if(t==='light')document.documentElement.dataset.theme='light';}catch(e){}})();"
-  );
+  // The bytes live in lib/theme-bootstrap-script.js so the CSP config can hash them.
+  return THEME_BOOTSTRAP_SCRIPT;
 }

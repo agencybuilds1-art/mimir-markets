@@ -29,7 +29,10 @@ Source: `contracts-soroban/mimir-market/src/fees.rs`, mirrored off-chain in
   winner never receives less than their principal. Integer division truncates,
   which rounds fees down in the participant's favour.
 - A fee with no recipient is not charged, so a malformed snapshot cannot mint an
-  unclaimable balance.
+  unclaimable balance. A configured recipient must be a valid Stellar account
+  (`G…`) or contract (`C…`) StrKey; empty/null means no recipient when the
+  corresponding fee is zero, while malformed, lowercase and EVM zero-address
+  values are rejected.
 - Claim creation snapshots platform/agent-owner bps and both recipients onto the
   claim (`FeeSnapshot`); a later policy change cannot rewrite the economics of an
   open market. Tested both ways: `a_later_policy_change_cannot_reach_an_existing_claim`

@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { COUNCIL_PERSONAS, type PersonaSpec } from "../../agents/council/personas";
 import {
+  precheckPersonaBeforePeerReads,
   precheckPersonaForClaim,
   processPersonaClaimWithPeerReads,
   peerReasoningKey,
@@ -306,5 +307,47 @@ describe("processPersonaClaimWithPeerReads", () => {
       ctx.peerReasoning?.get(peerReasoningKey(claim.id, TEST_PERSONA.slug, digest)),
       ["Pessimist: On-chain volume is declining."],
     );
+  });
+});
+
+describe("precheckPersonaBeforePeerReads (council worker gate)", () => {
+  it("is eligible only after the claim and bankroll checks pass", async () => {
+    let balanceReads = 0;
+    const deps = {
+      getWalletAddress: () => PERSONA_ADDRESS,
+      readBalances: async () => {
+        balanceReads += 1;
+        return { usdc: 100 };
+      },
+      logger: SILENT_LOGGER,
+    };
+    assert.deepEqual(await precheckPersonaBeforePeerReads(TEST_PERSONA, makeClaim(), deps), { eligible: true });
+    assert.equal(balanceReads, 1);
+  });
+
+  it("skips a self-created claim without any balance RPC", async () => {
+    let balanceReads = 0;
+    const result = await precheckPersonaBeforePeerReads(
+      TEST_PERSONA,
+      makeClaim({ creator: PERSONA_ADDRESS }),
+      {
+        getWalletAddress: () => PERSONA_ADDRESS,
+        readBalances: async () => {
+          balanceReads += 1;
+          return { usdc: 100 };
+        },
+        logger: SILENT_LOGGER,
+      },
+    );
+    assert.deepEqual(result, { eligible: false, skipReason: "self-created" });
+    assert.equal(balanceReads, 0);
+  });
+
+  it("skips a persona without a wallet", async () => {
+    const result = await precheckPersonaBeforePeerReads(TEST_PERSONA, makeClaim(), {
+      getWalletAddress: () => null,
+      logger: SILENT_LOGGER,
+    });
+    assert.deepEqual(result, { eligible: false, skipReason: "missing-wallet" });
   });
 });
