@@ -46,6 +46,11 @@ import { BATCH_GET_CLAIMS_MAX, batchGetClaims, getClaimCount, readClaimRaw } fro
 import { readAgentBalances } from "../../lib/agent-wallets";
 import { STELLAR_NETWORK, requireMarketContractId } from "../../lib/stellar";
 import { reportingPoll, runWorkerLoop } from "../../lib/ops/heartbeat";
+import {
+  councilCycleError,
+  isCouncilCycleSummary,
+  type CouncilCycleSummary,
+} from "../../lib/ops/health";
 import { resolvePollJitterMs } from "../../lib/ops/poll-jitter";
 import {
   BackoffError,
@@ -73,6 +78,10 @@ import {
   philosopherPublicEnv,
   philosopherSecretEnv,
 } from "./philosophers";
+import {
+  PersonaEvaluationTimeoutError,
+  runWithPersonaDeadline,
+} from "./shared/persona-deadline";
 import {
   processPersonaClaimWithPeerReads,
   runPersonaForClaim,
@@ -118,6 +127,7 @@ const PEER_READS_PER_PERSONA = CONFIG.peerReadsPerPersona;
 const PEER_READ_DELAY_MS   = CONFIG.peerReadDelayMs;
 const PEER_READ_CAP_USDC   = CONFIG.peerReadCapUsdc;
 const DRY_RUN              = process.env.COUNCIL_DRY_RUN === "1";
+const PERSONA_DEADLINE_MS  = CONFIG.personaDeadlineMs;
 const CONTRACT_ID          = requireMarketContractId();
 
 // ── Env guard ─────────────────────────────────────────────────────────────────
@@ -211,7 +221,7 @@ export function selectJoinableClaims(claims: ClaimOnChain[], now: number): Claim
 }
 
 // ── Poll loop ─────────────────────────────────────────────────────────────────
-async function poll(): Promise<void> {
+async function poll(): Promise<CouncilCycleSummary> {
   const now = Math.floor(Date.now() / 1000);
 
   let total: number;
@@ -263,7 +273,7 @@ async function poll(): Promise<void> {
   prunePeerReasoningCache(new Set(allClaims.map((claim) => claim.id)));
   if (allClaims.length === 0) {
     console.log("[council] No joinable claims this round.");
-    return;
+    return { evaluations: 0, stakes: 0, timeouts: 0, failures: 0, timedOutPersonas: [] };
   }
 
   // Focus on claims closest to settling — they're the most interesting for
@@ -276,36 +286,57 @@ async function poll(): Promise<void> {
     );
   }
 
+  let evaluationsThisCycle = 0;
   let stakesThisCycle = 0;
+  let timeoutsThisCycle = 0;
+  let failuresThisCycle = 0;
+  const timedOutPersonas: string[] = [];
 
   for (const persona of ALL_ACTIVE) {
     for (const claim of claims) {
+      evaluationsThisCycle += 1;
       try {
-        const result = await processPersonaClaimWithPeerReads(
-          persona,
-          claim,
-          ctx,
-          ALL_ACTIVE,
-          {
-            enabled: PEER_READS_ENABLED,
-            baseUrl: PEER_READS_BASE_URL,
-            readsPerPersona: PEER_READS_PER_PERSONA,
-            capUsdc: PEER_READ_CAP_USDC,
-            delayMs: PEER_READ_DELAY_MS,
-            dryRun: DRY_RUN,
-          },
-          {
-            runPersona: (p, c, context) =>
-              withBackoff("council", () => runPersonaForClaim(p, c, context), {
-                policy: COUNCIL_BACKOFF,
-              }) as Promise<PersonaStakeReceipt | null>,
-          },
-        );
+        const result = await runWithPersonaDeadline({
+          personaSlug: persona.slug,
+          claimId: claim.id,
+          deadlineMs: PERSONA_DEADLINE_MS,
+          task: () =>
+            processPersonaClaimWithPeerReads(
+              persona,
+              claim,
+              ctx,
+              ALL_ACTIVE,
+              {
+                enabled: PEER_READS_ENABLED,
+                baseUrl: PEER_READS_BASE_URL,
+                readsPerPersona: PEER_READS_PER_PERSONA,
+                capUsdc: PEER_READ_CAP_USDC,
+                delayMs: PEER_READ_DELAY_MS,
+                dryRun: DRY_RUN,
+              },
+              {
+                runPersona: (p, c, context) =>
+                  withBackoff("council", () => runPersonaForClaim(p, c, context), {
+                    policy: COUNCIL_BACKOFF,
+                  }) as Promise<PersonaStakeReceipt | null>,
+              },
+            ),
+        });
         if (result.receipt) stakesThisCycle += 1;
       } catch (err) {
-        if (err instanceof BackoffError) {
+        if (err instanceof PersonaEvaluationTimeoutError) {
+          timeoutsThisCycle += 1;
+          if (!timedOutPersonas.includes(persona.slug)) {
+            timedOutPersonas.push(persona.slug);
+          }
+          console.warn(
+            `[council:${persona.slug}] ${err.message} — skipping to next persona`,
+          );
+        } else if (err instanceof BackoffError) {
+          failuresThisCycle += 1;
           console.warn(`[council:${persona.slug}] ${describeBackoffError(err)} on claim #${claim.id}`);
         } else {
+          failuresThisCycle += 1;
           console.error(
             `[council:${persona.slug}] error on claim #${claim.id}:`,
             err instanceof Error ? err.message : err,
@@ -323,6 +354,14 @@ async function poll(): Promise<void> {
       ? `[council] Cycle complete — ${stakesThisCycle} new stakes submitted.`
       : "[council] Cycle complete — no new stakes.",
   );
+
+  return {
+    evaluations: evaluationsThisCycle,
+    stakes: stakesThisCycle,
+    timeouts: timeoutsThisCycle,
+    failures: failuresThisCycle,
+    timedOutPersonas,
+  };
 }
 
 // ── Entry ─────────────────────────────────────────────────────────────────────
@@ -336,6 +375,7 @@ async function main(): Promise<void> {
   console.log(`  Philosophers   : ${PHILOSOPHERS_ENABLED ? `${ACTIVE_PHILOSOPHERS.length} / ${PHILOSOPHER_PERSONAS.length}` : "off"}`);
   console.log(`  Max claims/cycle: ${MAX_CLAIMS_PER_CYCLE}`);
   console.log(`  Decision gap   : ${DECISION_DELAY_MS / 1000}s`);
+  console.log(`  Persona cutoff : ${PERSONA_DEADLINE_MS > 0 ? `${PERSONA_DEADLINE_MS / 1000}s` : "off"}`);
   console.log(`  Peer reads     : ${PEER_READS_ENABLED ? `${PEER_READS_PER_PERSONA}/persona via ${PEER_READS_BASE_URL}` : "off"}`);
   console.log(`  Peer read gap  : ${PEER_READ_DELAY_MS / 1000}s`);
   console.log(`  Poll every     : ${POLL_INTERVAL_MS / 1000}s`);
@@ -363,7 +403,11 @@ async function main(): Promise<void> {
   console.log("═══════════════════════════════════════════════\n");
 
   const safePoll = () =>
-    reportingPoll("council", "council", POLL_INTERVAL_MS / 1000, poll, { pause: "council_worker" });
+    reportingPoll("council", "council", POLL_INTERVAL_MS / 1000, poll, {
+      pause: "council_worker",
+      errorFrom: (result) =>
+        isCouncilCycleSummary(result) ? councilCycleError(result) : undefined,
+    });
 
   await runWorkerLoop({
     worker: "council",
